@@ -1,8 +1,7 @@
 use cidr::Ipv4Cidr;
 use color_eyre::eyre::Result;
 use dns_lookup::{lookup_addr, lookup_host};
-use futures::future::{AbortHandle, Abortable};
-use futures::FutureExt;
+use futures::future::join_all;
 
 use pnet::datalink::{Channel, NetworkInterface};
 use pnet::packet::{
@@ -22,7 +21,7 @@ use tokio::{
 };
 
 use super::Component;
-use crate::{action::Action, mode::Mode, tui::Frame};
+use crate::{action::Action, mode::Mode, tui::Frame, utils::get_ips4_from_cidr};
 use crossterm::event::{KeyCode, KeyEvent};
 use mac_oui::Oui;
 use rand::random;
@@ -30,6 +29,7 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 static POOL_SIZE: usize = 32;
+static INPUT_SIZE: usize = 30;
 
 struct ScannedIp {
     ip: String,
@@ -50,7 +50,6 @@ pub struct Discovery {
     task: JoinHandle<()>,
     oui: Option<Oui>,
     // arp_tasks: Vec<JoinHandle<_, _>>,
-    abortables: Vec<AbortHandle>,
 }
 
 impl Default for Discovery {
@@ -73,118 +72,22 @@ impl Discovery {
             mode: Mode::Normal,
             oui: None,
             // arp_tasks: Vec::new(),
-            abortables: Vec::new(),
         }
     }
 
-    fn send_arp(&mut self, target_ip: Ipv4Addr) {
-        let active_interface = self.active_interface.clone().unwrap();
-
-        let ipv4 = active_interface
-            .clone()
-            .ips
-            .iter()
-            .find(|f| f.is_ipv4())
-            .unwrap()
-            .clone();
-        let source_ip: Ipv4Addr = ipv4.ip().to_string().parse().unwrap();
-
-        let (mut sender, mut receiver) =
-            match pnet::datalink::channel(&active_interface, Default::default()) {
-                Ok(Channel::Ethernet(tx, rx)) => (tx, rx),
-                Ok(_) => panic!("Unknown channel type"),
-                Err(e) => panic!("Error happened {}", e),
-            };
-
-        let mut ethernet_buffer = [0u8; 42];
-        let mut ethernet_packet = MutableEthernetPacket::new(&mut ethernet_buffer).unwrap();
-
-        ethernet_packet.set_destination(MacAddr::broadcast());
-        ethernet_packet.set_source(active_interface.mac.unwrap());
-        ethernet_packet.set_ethertype(EtherTypes::Arp);
-
-        let mut arp_buffer = [0u8; 28];
-        let mut arp_packet = MutableArpPacket::new(&mut arp_buffer).unwrap();
-
-        arp_packet.set_hardware_type(ArpHardwareTypes::Ethernet);
-        arp_packet.set_protocol_type(EtherTypes::Ipv4);
-        arp_packet.set_hw_addr_len(6);
-        arp_packet.set_proto_addr_len(4);
-        arp_packet.set_operation(ArpOperations::Request);
-        arp_packet.set_sender_hw_addr(active_interface.mac.unwrap());
-        arp_packet.set_sender_proto_addr(source_ip);
-        arp_packet.set_target_hw_addr(MacAddr::zero());
-        arp_packet.set_target_proto_addr(target_ip);
-
-        ethernet_packet.set_payload(arp_packet.packet_mut());
-
-        sender
-            .send_to(ethernet_packet.packet(), None)
-            .unwrap()
-            .unwrap();
-
-        let tx = self.action_tx.clone().unwrap();
-        let (abort_handle, abort_reg) = AbortHandle::new_pair();
-        self.abortables.push(abort_handle.clone());
-        let task = tokio::spawn(Abortable::new(
-            async move {
-                loop {
-                    let buf = receiver.next().unwrap_or_default();
-                    if buf.len() >= MutableEthernetPacket::minimum_packet_size() {
-                        let arp =
-                            ArpPacket::new(&buf[MutableEthernetPacket::minimum_packet_size()..])
-                                .unwrap();
-                        if arp.get_sender_proto_addr() == target_ip
-                            && arp.get_target_hw_addr() == active_interface.mac.unwrap()
-                        {
-                            tx.send(Action::ArpRecieve(target_ip, arp.get_sender_hw_addr()))
-                                .unwrap();
-                        }
-                    }
-                    // tokio::task::yield_now().await;
-                }
-            },
-            abort_reg,
-        ).boxed());
-        // self.arp_tasks.push(task);
-        // let abort_handle = abort_handle.clone();
-        // let abort_handle = abort_handle.clone();
-        let timeout_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            abort_handle.abort();
-        });
-    }
-
-    fn abort_arp_tasks(&mut self) {
-        // for t in &self.arp_tasks {
-        //     t.abort();
-        // }
-
-        for t in &self.abortables {
-            t.abort();
-        }
-        self.abortables.clear();
-    }
-
-    fn set_cidr(&mut self, cidr_str: String) {
+    fn set_cidr(&mut self, cidr_str: String, scan: bool) {
         match &cidr_str.parse::<Ipv4Cidr>() {
             Ok(ip_cidr) => {
                 self.cidr = Some(*ip_cidr);
-                self.scan();
+                if scan {
+                    self.scan();
+                }
             }
             Err(e) => {
                 let tx = self.action_tx.clone().unwrap();
                 tx.send(Action::CidrError).unwrap();
             }
         }
-    }
-
-    fn get_ips(cidr: Ipv4Cidr) -> Vec<Ipv4Addr> {
-        let mut ips = Vec::new();
-        for ip in cidr.iter() {
-            ips.push(ip.address());
-        }
-        ips
     }
 
     fn reset_scan(&mut self) {
@@ -198,7 +101,7 @@ impl Discovery {
         if let Some(cidr) = self.cidr {
             let tx = self.action_tx.clone().unwrap();
             self.task = tokio::spawn(async move {
-                let ips = Self::get_ips(cidr);
+                let ips = get_ips4_from_cidr(cidr);
                 let tx = tx.clone();
                 let chunks: Vec<_> = ips.chunks(POOL_SIZE).collect();
                 for chunk in chunks {
@@ -214,7 +117,8 @@ impl Discovery {
                                     .pinger(IpAddr::V4(ip), PingIdentifier(random()))
                                     .await;
                                 pinger.timeout(Duration::from_secs(2));
-                                match pinger.ping(PingSequence(3), &payload).await {
+
+                                match pinger.ping(PingSequence(2), &payload).await {
                                     Ok((IcmpPacket::V4(packet), dur)) => {
                                         tx.send(Action::PingIp(packet.get_real_dest().to_string()))
                                             .unwrap_or_default();
@@ -231,9 +135,7 @@ impl Discovery {
                         })
                         .collect();
 
-                    for task in tasks {
-                        task.await.unwrap();
-                    }
+                    let _ = join_all(tasks).await;
                 }
             });
         };
@@ -265,30 +167,7 @@ impl Discovery {
         }
     }
 
-    fn process_mac(&mut self, ip: Ipv4Addr, mac: MacAddr) {
-        if let Some(n) = self
-            .scanned_ips
-            .iter_mut()
-            .find(|item| item.ip == ip.to_string())
-        {
-            n.mac = mac.to_string();
-
-            if let Some(oui) = &self.oui {
-                let oui_res = oui.lookup_by_mac(&n.mac);
-                match oui_res {
-                    Ok(e) => {
-                        if let Some(oui_res) = e {
-                            let cn = oui_res.company_name.clone();
-                            n.vendor = cn;
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-    }
-
-    pub fn make_ui(&mut self) -> Table {
+    pub fn make_table(&mut self) -> Table {
         let header = Row::new(vec!["ip", "hostname", "mac", "vendor"])
             .style(Style::default().fg(Color::Yellow))
             .bottom_margin(1);
@@ -394,22 +273,13 @@ impl Component for Discovery {
     fn init(&mut self, area: Rect) -> Result<()> {
         if self.cidr == None {
             let cidr_range = "192.168.1.0/24";
-            match cidr_range.parse::<Ipv4Cidr>() {
-                Ok(ip_cidr) => {
-                    self.cidr = Some(ip_cidr);
-                    // self.scan();
-                }
-                Err(e) => {
-                    // eprintln!("Error parsing CIDR range: {}", e);
-                }
-            }
+            self.set_cidr(String::from(cidr_range), false);
         }
-
+        // -- init oui
         match Oui::default() {
             Ok(s) => self.oui = Some(s),
             Err(_) => self.oui = None,
         }
-
         Ok(())
     }
 
@@ -424,7 +294,7 @@ impl Component for Discovery {
             Mode::Input => match key.code {
                 KeyCode::Enter => {
                     if let Some(sender) = &self.action_tx {
-                        self.set_cidr(self.input.value().to_string());
+                        self.set_cidr(self.input.value().to_string(), true);
                     }
                     Action::ModeChange(Mode::Normal)
                 }
@@ -460,17 +330,6 @@ impl Component for Discovery {
             }
             self.active_interface = Some(intf);
         }
-        // if let Action::Abort = action {
-        //     self.abort_arp_tasks();
-        // }
-        // -- quit
-        if let Action::Quit = action {
-            self.abort_arp_tasks();
-        }
-        // -- ARP packet recieved
-        if let Action::ArpRecieve(target_ip, mac) = action {
-            self.process_mac(target_ip, mac);
-        }
         // -- MODE CHANGE
         if let Action::ModeChange(mode) = action {
             if mode == Mode::Input {
@@ -493,7 +352,7 @@ impl Component for Discovery {
         let mut table_rect = layout[1].clone();
         table_rect.y += 1;
         table_rect.height -= 1;
-        let block = self.make_ui();
+        let block = self.make_table();
         f.render_widget(block, table_rect);
         // f.render_stateful_widget(block, table_rect);
 
@@ -505,8 +364,14 @@ impl Component for Discovery {
         }
 
         // -- INPUT
-        let input_rect = Rect::new(table_rect.width - 31, table_rect.y + 1, 30, 3);
-        let scroll = self.input.visual_scroll(30);
+        let input_size: u16 = INPUT_SIZE as u16;
+        let input_rect = Rect::new(
+            table_rect.width - (input_size + 1),
+            table_rect.y + 1,
+            input_size,
+            3,
+        );
+        let scroll = self.input.visual_scroll(INPUT_SIZE);
         let block = self.make_input(scroll);
         f.render_widget(block, input_rect);
         // -- cursor
